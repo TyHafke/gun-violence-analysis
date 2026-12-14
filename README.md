@@ -44,7 +44,7 @@ Limitations include missing information, potential reporting bias, and keyword-b
 
 ## Full Analysis Report
 
-[View the interactive HTML report](https://tyhafke.github.io/gun-violence-analysis/gun-violence-analysis.html)
+[View the Full Analysis Report](https://tyhafke.github.io/gun-violence-analysis/sta418-gun-violence-analysis.html)
 
 ## Authors
 

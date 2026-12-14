@@ -1,0 +1,850 @@
+---
+title: "STA 418 Final Project"
+author: "Liam Duncan & Ty Hafke"
+date: today
+format:
+  html:
+    theme: yeti
+    toc: true
+    self-contained: true
+    embed-resources: true
+execute:
+  error: false
+  warning: false
+  message: false
+---
+
+#Loading in libraries that will be used
+
+```{r}
+library(readxl)
+library(tidyverse)
+library(broom)
+library(ggthemes)
+library(flextable)
+library(patchwork)
+library(janitor)
+library(skimr)
+library(ggwordcloud)
+library(showtext)
+library(tidytext)
+library(ggpubr)
+library(ggtext)
+library(scales)
+library(mice)
+library(naniar)
+library(gapminder)
+library(leaflet)
+library(sf)
+library(tigris)
+library(tidycensus)
+library(tidygeocoder)
+```
+
+#Reading in data set
+```{r}
+Gun_Violence <- read_csv("gun_violence_geo.csv")
+```
+
+# Data Dictionary 
+
+```{r}
+dictionary <- tibble(
+  Variable = c(
+    "geoid",
+    "incident_id",
+    "date",
+    "state",
+    "city",
+    "county",
+    "business_or_school",
+    "address",
+    "latitude",
+    "longitude",
+    "number_victims_killed",
+    "number_victims_injured",
+    "number_suspects_killed",
+    "number_suspects_injured",
+    "number_suspects_arrested",
+    "incident_characteristics"
+  ),
+  Type = c(
+    "Character",
+    "Numeric",
+    "Date-time (POSIXct)",
+    "Character",
+    "Character",
+    "Character",
+    "Character",
+    "Character",
+    "Numeric",
+    "Numeric",
+    "Numeric",
+    "Numeric",
+    "Numeric",
+    "Numeric",
+    "Numeric",
+    "Character"
+  ),
+  Description = c(
+    "County GEOID identifier",
+    "Unique incident identifier",
+    "Incident date",
+    "Incident state",
+    "Incident city",
+    "Incident county",
+    "Business or school involved",
+    "Incident address",
+    "Latitude in decimal degrees",
+    "Longitude in decimal degrees",
+    "Victims killed",
+    "Victims injured",
+    "Suspects killed",
+    "Suspects injured",
+    "Suspects arrested",
+    "Incident description"
+  )
+)
+
+flextable(dictionary) |>
+  theme_vanilla() |>
+  autofit()
+```
+
+
+# Data Cleaning
+
+```{r}
+# Check for missing geographic coordinates
+sum(is.na(Gun_Violence$latitude))
+sum(is.na(Gun_Violence$longitude))
+
+# Remove incidents with missing coordinates
+Gun_Violence <- Gun_Violence |>
+  filter(!is.na(latitude), !is.na(longitude))
+```
+
+## Merging Data Sets
+
+```{r}
+#We have numerous missing values for our data set in `county` and `business_or_school` so we will start by filling in county by using geoid, longitude, and latitude.
+
+# Remove incidents with missing coordinates
+Gun_Violence <- Gun_Violence |>
+  filter(!is.na(latitude), !is.na(longitude))
+
+points_sf <- st_as_sf(
+  Gun_Violence,
+  coords = c("longitude", "latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+counties_sf <- counties(
+  cb = TRUE,
+  resolution = "20m"
+)
+
+
+counties_sf <- st_transform(
+  counties_sf,
+  crs = st_crs(points_sf)
+)
+
+joined <- st_join(
+  points_sf,
+  counties_sf[, "NAME"]
+)
+
+# Create a table of recovered county names
+county_lookup <- joined |>
+  st_drop_geometry() |>
+  dplyr::select(incident_id, NAME) |>
+  distinct()
+
+# Check for duplicate incident IDs in the lookup
+county_lookup |>
+  count(incident_id) |>
+  filter(n > 1)
+
+# Merge recovered county names with the original data
+Gun_Violence <- Gun_Violence |>
+  left_join(county_lookup, by = "incident_id") |>
+  mutate(county = ifelse(is.na(county), NAME, county)) |>
+  dplyr::select(-NAME)
+
+
+```
+
+
+We merged the gun violence data with county information obtained using the geographic coordinates of each incident. We used a left join based on incident ID to recover missing county names while retaining the original incident records.
+
+
+```{r}
+Gun_Violence %>%
+  summarise(across(
+    everything(),
+    ~sum(is.na(.))
+  )) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "missing_count"
+  ) %>%
+  arrange(desc(missing_count))
+```
+
+
+```{r}
+missing_summary <- Gun_Violence %>%
+  summarise(across(
+    everything(),
+    ~mean(is.na(.))*100
+  )) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "percent_missing"
+  ) %>%
+  arrange(desc(percent_missing))
+
+missing_summary
+```
+
+
+
+```{r}
+gg_miss_var(
+  Gun_Violence,
+  show_pct = TRUE
+) +
+labs(title = "Missing Values by Variable") +
+  theme_minimal()
+
+Gun_Violence %>%
+  slice_sample(n = 1000) %>%
+  vis_miss() +
+  theme_minimal()
+```
+
+Originally, approximately 99.8% of county names were missing. After cleaning, most of these were recovered using geographic coordinates. The business_or_school and address variables still have approximately 81.3% and 2.48% missing values, respectively. This limits our ability to analyze these variables. However, the victim counts and dates contain no missing values.
+
+## String manipulation
+
+```{r}
+Gun_Violence <- Gun_Violence %>%
+  mutate(
+    incident_characteristics =
+      str_to_lower(incident_characteristics)
+  )
+
+Gun_Violence <- Gun_Violence %>%
+  mutate(
+    school_related =
+      str_detect(
+        incident_characteristics,
+        "school"
+      )
+  )
+
+Gun_Violence <- Gun_Violence %>%
+  mutate(
+    n_characteristics =
+      str_count(
+        incident_characteristics,
+        "\n"
+      ) + 1
+  )
+Gun_Violence |>
+  summarize(avg_characteristics =
+              mean(n_characteristics, na.rm = TRUE))
+
+
+Gun_Violence <- Gun_Violence %>%
+  mutate(
+    weapon_context =
+      str_extract(
+        incident_characteristics,
+        "drive-by|school|suicide|officer involved|gun|knife|murder|dead|work|Dead"
+      )
+  )
+
+
+
+Gun_Violence %>%
+  count(weapon_context) %>%
+  filter(!is.na(weapon_context)) %>%
+  ggplot(
+    aes(
+      reorder(weapon_context, n),
+      n
+    )
+  ) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "First Matching Incident Keyword",
+    x = "Incident Type",
+    y = "Count",
+    caption = "Source: Gun Violence Archive"
+  ) +
+  theme_minimal()
+
+
+```
+All the string functions above serve a different purpose to try to help make further data analysis easier. The first one is helping to make it not case sensitve so it is easier to find the information as opposed to not finding something over improper capiatlization. We made the second one to detect when the shooting is school related so that it can potentially be compared aganist other catergories. We also wanted to try to count the number of things assoicated with shootings such as weapon, dead, etc. The fourth one was done so we can see and make a graphic of keywords that we might be interested in.
+
+
+## Date Time functions
+
+```{r}
+Gun_Violence <- Gun_Violence %>%
+  mutate(
+    incident_year = year(date)
+  )
+
+Gun_Violence %>%
+  count(incident_year) %>%
+  ggplot(
+    aes(incident_year, n)
+  ) +
+  geom_col(fill = "firebrick") +
+  labs(
+    title = "Gun Violence Incidents by Year",
+    x = "Year",
+    y = "Number of Incidents",
+    caption = "Source: Gun Violence Archive"
+  ) +
+  theme_minimal()
+```
+
+The code above is being used to show how over each year, the amount of gun violence incidents have changed and we can see that is not a consistent increase or decrease which is important to note. It is also interesting that the year covid started, there was a massive jump in shootings which has gone down somewhat but has not gone below pre-pandemic level.
+
+```{r}
+Gun_Violence <- Gun_Violence %>%
+  mutate(
+    incident_month = month(
+      date,
+      label = TRUE
+    )
+  )
+
+Gun_Violence %>%
+  count(incident_month) %>%
+  ggplot(
+    aes(
+      incident_month,
+      n
+    )
+  ) +
+  geom_col(fill = "steelblue") +
+  labs(
+    title = "Gun Violence Incidents by Month",
+    x = "Month",
+    y = "Number of Incidents",
+    caption = "Source: Gun Violence Archive"
+  ) +
+  theme_minimal()
+```
+
+
+The largest numbers of documented gun violence incidents occurred during June, July, and August, with July having the highest count. Incident counts generally increased from February through July, suggesting a seasonal pattern.
+
+
+```{r}
+Gun_Violence %>%
+  mutate(
+    month_year = floor_date(date, "month")
+  ) %>%
+  count(month_year) %>%
+  ggplot(
+    aes(month_year, n)
+  ) +
+  geom_line(
+    color = "black",
+    linewidth = 1
+  ) +
+  labs(
+    title = "Monthly Gun Violence Trend",
+    x = "Month",
+    y = "Incidents",
+    caption = "Source: Gun Violence Archive"
+  ) +
+  theme_minimal()
+```
+
+In here, we can also that there are definitly large spikes with the data almost showing what seems to be cycles of the data showing us how it follows some sort of pattern, wondering if there might be something further contributing to it.
+
+
+# Exploratory Data Analysis
+## Tables of Summary Statistics
+
+```{r}
+#| label: tbl-day-severity
+#| tbl-cap: "Average victim deaths and injuries by day of week."
+
+severity_by_day <- Gun_Violence %>%
+  mutate(
+    day_of_week = wday(date, label = TRUE)
+  ) %>%
+  group_by(day_of_week) %>%
+  summarise(
+    avg_killed = round(mean(number_victims_killed, na.rm = TRUE), 2),
+    sd_killed = round(sd(number_victims_killed, na.rm = TRUE), 2),
+    avg_injured = round(mean(number_victims_injured, na.rm = TRUE), 2),
+    incidents = n()
+  ) %>%
+  arrange(desc(avg_killed))
+
+flextable(severity_by_day) |>
+  theme_vanilla() |>
+  autofit()
+
+
+```
+
+
+As shown in @tbl-day-severity, the average number of deaths per incident remains relatively consistent throughout the week. However, Saturday and Sunday have higher average injury counts and more documented incidents. Sunday also has the largest standard deviation in victim deaths.
+
+
+
+```{r}
+#| label: tbl-year-severity
+#| tbl-cap: "Average number of victims per incident by year."
+
+Gun_Violence <- Gun_Violence %>%
+  mutate(
+    total_victims =
+      number_victims_killed +
+      number_victims_injured
+  )
+
+severity_by_year <- Gun_Violence %>%
+  mutate(
+    incident_year = year(date)
+  ) %>%
+  group_by(incident_year) %>%
+  summarise(
+    avg_total_victims =
+      round(mean(total_victims, na.rm = TRUE), 2),
+
+    median_total_victims =
+      round(median(total_victims, na.rm = TRUE), 2),
+
+    sd_total_victims =
+      round(sd(total_victims, na.rm = TRUE), 2),
+
+    incidents = n()
+  )
+
+severity_by_year |>
+  mutate(incident_year = as.character(incident_year)) |>
+  flextable() |>
+  theme_vanilla() |>
+  autofit()
+```
+
+
+
+
+As seen in @tbl-year-severity, you can see How the numbers have changed based on year over time. It is interesting that the total victims on average don't seem to have a major difference but there is definitly a large post covid increase in shootings which is interesting to note here.
+
+
+## Data Visualizations 
+
+```{r}
+ggplot(
+  Gun_Violence,
+  aes(x = number_victims_injured)
+) +
+  geom_histogram(
+    fill = "#0072B2",
+    color = "white",
+    binwidth = 1 
+  ) +
+  labs(
+    title = "Distribution of Injuries Per Gun Violence Incident",
+    x = "Number of Injured Victims",
+    y = "Number of Incidents",
+    caption = "Source: Gun Violence Dataset"
+  ) +
+  theme_minimal()
+
+Gun_Violence %>%
+  filter(number_victims_killed > 0) %>%
+  ggplot(
+    aes(x = number_victims_killed)
+  ) +
+  geom_histogram(
+    bins = 30,
+    fill = "#0072B2",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribution of Fatalities Among Incidents With At Least One Death",
+    x = "Number of Victims Killed",
+    y = "Number of Incidents",
+    caption = "Source: Gun_Violence dataset"
+  ) +
+  theme_minimal()
+
+Gun_Violence %>%
+  filter(number_victims_killed > 0) %>%
+  ggplot(
+    aes(number_victims_killed)
+  ) +
+  geom_histogram(
+    bins = 20,
+    fill = "#0072B2",
+    color = "white"
+  ) +
+  coord_cartesian(xlim = c(1, 20)) +
+  labs(
+    title = "Victim Fatalities Per Incident",
+    x = "Victims Killed",
+    y = "Number of Incidents",
+    caption = "Source: Gun Violence Archive"
+  ) +
+  theme_minimal()
+
+
+fatality_groups <- Gun_Violence %>%
+  mutate(
+    fatality_category = case_when(
+      number_victims_killed == 0 ~ "None",
+      number_victims_killed == 1 ~ "One",
+      number_victims_killed <= 4 ~ "2-4",
+      number_victims_killed <= 9 ~ "5-9",
+      TRUE ~ "10+"
+    )
+  )
+fatality_groups %>%
+  count(fatality_category) %>%
+  ggplot(
+    aes(
+      reorder(fatality_category, n),
+      n
+    )
+  ) +
+  geom_col(fill = "#0072B2") +
+  labs(
+    title = "Distribution of Incident Fatality Categories",
+    x = "Fatality Category",
+    y = "Number of Incidents",
+    caption = "Source: Gun Violence Archive"
+  ) +
+  theme_minimal()
+```
+
+
+```{r}
+Gun_Violence <- Gun_Violence %>%
+  mutate(
+    day_of_week = wday(date, label = TRUE)
+  )
+
+ggplot(
+  Gun_Violence,
+  aes(
+    x = day_of_week,
+    y = number_victims_killed,
+    fill = day_of_week
+  )
+) +
+  geom_boxplot() +
+  scale_fill_brewer(palette = "Set2") +
+  labs(
+    title = "Victim Deaths by Day of Week",
+    x = "Day of Week",
+    y = "Victims Killed",
+    caption = "Source: Gun Violence Dataset"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none"
+  )
+```
+We can see that all days have a good number of outliers for fatileties, showing that there might be a high concentration of fatialties towards the low end
+
+
+```{r}
+Gun_Violence %>%
+  mutate(
+    day_of_week = lubridate::wday(date, label = TRUE)
+  ) %>%
+  ggplot(
+    aes(
+      day_of_week,
+      number_victims_injured,
+      fill = day_of_week
+    )
+  ) +
+  geom_violin() +
+  scale_fill_brewer(palette = "Set2") +
+  labs(
+    title = "Distribution of Injuries by Day of Week",
+    x = "Day of Week",
+    y = "Victims Injured",
+    caption = "Source: Gun_Violence dataset"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none"
+  )
+
+```
+
+
+
+
+```{r}
+characteristics_summary <- Gun_Violence %>%
+mutate(
+school_related =
+str_detect(
+str_to_lower(incident_characteristics),
+"school"
+)
+) %>%
+count(
+school_related
+)
+
+ggplot(
+characteristics_summary,
+aes(
+x = factor(school_related),
+y = n,
+fill = factor(school_related)
+)
+) +
+geom_col() +
+scale_fill_brewer(palette = "Dark2") +
+labs(
+title = "School Related vs Non-School Related Incidents",
+x = "School Related",
+y = "Number of Incidents",
+caption = "Source: Gun Violence Dataset"
+) +
+theme_minimal() +
+theme(
+legend.position = "none"
+)
+```
+
+
+
+
+
+
+```{r}
+ggplot(
+  Gun_Violence,
+  aes(
+    x = number_victims_injured,
+    y = number_victims_killed
+  )
+) +
+  geom_point(
+    alpha = .3,
+    color = "#009E73"
+  ) +
+  geom_smooth(
+    method = "lm",
+    color = "black"
+  ) +
+  labs(
+    title = "Relationship Between Injuries and Deaths",
+    x = "Victims Injured",
+    y = "Victims Killed",
+    caption = "Source: Gun Violence Dataset"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+
+```{r}
+word_data <- Gun_Violence %>%
+  select(incident_characteristics) %>%
+  unnest_tokens(word, incident_characteristics) %>%
+  count(word, sort = TRUE)
+
+ggplot(
+  word_data %>% slice_max(n, n = 50),
+  aes(
+    label = word,
+    size = n
+  )
+) +
+  geom_text_wordcloud() +
+  labs(title = "Common Words in Incident Characteristics",
+       caption = "Source: Gun Violence Archive") +
+  theme_minimal()
+```
+
+Most documented incidents involve relatively few victims, although there are some extreme outliers. More than half of the recorded incidents involve no victim deaths. The distributions of fatalities are relatively similar across days of the week. Incidents containing school-related keywords are also much less common than other incidents. However, our classification method may not accurately identify every school-related incident.
+
+# Permutation or Randomization Test
+ We will be trying to look into and understand if incidents classified as school-related have a different average number of victims injured than non-school-related incidents? We are doing this since it is a important dividning catergory and it also might lead to uncovering some other relationship.
+ 
+```{r}
+Gun_Violence <- Gun_Violence |>
+  mutate(
+    school_related =
+      str_detect(
+        str_to_lower(incident_characteristics),
+        "school"
+      )
+  )
+
+# Exclude incidents with missing classifications
+test_data <- Gun_Violence |>
+  filter(!is.na(school_related))
+```
+
+
+$$H_0 : \mu_{school} = \mu_{non-school}$$
+
+$$H_A : \mu_{school} \neq \mu_{non-school}$$
+
+Within this, we will be seeing if the null hypothesis can be refuted and if the altentive hypothesis appears more accurate with us assuming there is no difference for the null hypothesis and that there is a difference in victims for our altentive hypothesis
+
+
+
+```{r}
+observed_difference <- test_data |>
+  group_by(school_related) |>
+  summarise(
+    mean_injuries =
+      mean(number_victims_injured,
+           na.rm = TRUE)
+  ) |>
+  pull(mean_injuries)
+
+observed_difference <-
+  observed_difference[2] -
+  observed_difference[1]
+
+observed_difference
+```
+
+```{r}
+set.seed(1994)
+
+n_simulations <- 5000
+
+permuted_differences <- replicate(
+  n_simulations,
+  {
+
+    shuffled_group <-
+      sample(
+        test_data$school_related
+      )
+
+    data.frame(
+      injuries =
+        test_data$number_victims_injured,
+      group =
+        shuffled_group
+    ) |>
+      group_by(group) |>
+      summarise(
+        avg =
+          mean(
+            injuries,
+            na.rm = TRUE
+          )
+      ) |>
+      pull(avg) |>
+      (\(x) x[2] - x[1])()
+
+  }
+)
+```
+
+
+
+
+```{r}
+null_distribution <-
+  tibble(
+    difference =
+      permuted_differences
+  )
+```
+
+
+
+```{r}
+critical_values <-
+  quantile(
+    abs(null_distribution$difference),
+    probs = .95
+  )
+```
+
+
+
+```{r}
+null_distribution |>
+  ggplot(
+    aes(
+      x = difference
+    )
+  ) +
+  geom_histogram(
+    bins = 40,
+    fill = "cornflowerblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept =
+      observed_difference,
+    color = "red",
+    linewidth = 1
+  ) +
+  geom_vline(
+    xintercept =
+      c(-critical_values,
+        critical_values),
+    color = "black",
+    linetype = "dashed"
+  ) +
+  labs(
+    title =
+      "Permutation Distribution of Mean Difference in Injuries",
+    x =
+      "Difference in Mean Injuries",
+    y =
+      "Number of Simulations",
+    caption =
+      "Source: Gun Violence Dataset"
+  ) +
+  theme_few()
+```
+
+
+```{r}
+# Calculate the permutation p-value
+p_value <- mean(
+  abs(permuted_differences) >=
+    abs(observed_difference)
+)
+
+p_value
+```
+The permutation test resulted in a p-value of 0.002. Since this is less than our significance level of 0.05, we reject the null hypothesis. There is statistically significant evidence that the average number of injured victims differs between incidents identified as school-related and other incidents. However, our classification method relies on detecting the word school in the incident descriptions, which may not accurately classify every incident. The test assumes that incidents are exchangeable between groups under the null hypothesis, and the results do not establish a causal relationship.
+
+# Conclusions / Main Takeaways
+
+The number of documented gun violence incidents increased substantially in 2020 and peaked in 2021 before declining in the following years. However, the average number of victims per incident remained relatively consistent. We also found higher incident counts during the summer months and on weekends. Our permutation test showed a statistically significant difference in average injuries between incidents identified as school-related and other incidents. Overall, our analysis identified several patterns in the frequency and severity of gun violence, although missing information and limitations in incident classification should be considered when interpreting these results.
+
+# Contributions of Each Group Member
+
+**Ty Hafke: I contributed to the initial exploratory data analysis, identification and interpretation of missing values, creation of summary statistics and visualizations, and analysis of gun violence trends over time. I also helped review and revise the final report, improve the organization and formatting, and ensure that the project met the requirements of the grading rubric.** 
+
+**Liam Duncan: I contributed by making the data dictionary, finding the correct R libraries to do the analysis, I worked on imputing values wherever possible, string manipulations, date time functions, working on the permutation tests and then interpreting and properly analyzing the p test that we got as a result of running those tests. I also helped to code and analyze any of the work done for the data exploration.**
